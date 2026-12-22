@@ -57,6 +57,20 @@ jobs:
 
           echo "Task file OK and GEMINI_API_KEY is present."
 
+      - name: Network diagnostic (no secrets)
+        if: steps.guard.outputs.skip == 'false'
+        run: |
+          set -uo pipefail
+
+          echo "=== DNS resolution ==="
+          getent ahosts generativelanguage.googleapis.com || echo "getent: no result"
+
+          echo "=== Verbose connect test (IPv4 only, no auth) ==="
+          curl -sv -4 --connect-timeout 15 --max-time 20 -o /dev/null \
+            https://generativelanguage.googleapis.com 2>&1 || true
+
+          echo "=== Diagnostic finished ==="
+
       - name: Call Gemini and write the result
         if: steps.guard.outputs.skip == 'false'
         env:
@@ -69,7 +83,7 @@ jobs:
           BODY=$(jq -n --arg t "$TASK" '{contents:[{parts:[{text:$t}]}]}')
 
           HTTP=""
-          HTTP=$(curl -sS --fail-with-body \
+          HTTP=$(curl -sS -4 --fail-with-body \
             --connect-timeout 10 --max-time 60 --retry 2 --retry-delay 5 \
             -o /tmp/gemini.json -w '%{http_code}' \
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent" \
