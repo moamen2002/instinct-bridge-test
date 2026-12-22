@@ -1,0 +1,132 @@
+name: bridge-test-002
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-test-002:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Skip if the result already exists
+        id: guard
+        run: |
+          if [ -f tasks/outbox/test-002-result.json ]; then
+            echo "Result already exists - skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No result yet - will run."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check the task file and the key
+        if: steps.guard.outputs.skip == 'false'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [ ! -f tasks/inbox/test-002.json ]; then
+            echo "Missing tasks/inbox/test-002.json"
+            exit 1
+          fi
+
+          TASK=$(jq -r '.task // empty' tasks/inbox/test-002.json)
+          if [ -z "$TASK" ]; then
+            echo "tasks/inbox/test-002.json has no task text"
+            exit 1
+          fi
+
+          TASK_ID_CHECK=$(jq -r '.task_id // empty' tasks/inbox/test-002.json)
+          if [ -z "$TASK_ID_CHECK" ]; then
+            echo "tasks/inbox/test-002.json has no task_id"
+            exit 1
+          fi
+
+          if [ -z "${GEMINI_API_KEY:-}" ]; then
+            echo "GEMINI_API_KEY is empty or not set."
+            echo "Add it in Settings > Secrets and variables > Actions > New repository secret."
+            exit 1
+          fi
+
+          echo "Task file OK and GEMINI_API_KEY is present."
+
+      - name: Call Gemini and write the result
+        if: steps.guard.outputs.skip == 'false'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -uo pipefail
+
+          TASK_ID=$(jq -r '.task_id' tasks/inbox/test-002.json)
+          TASK=$(jq -r '.task' tasks/inbox/test-002.json)
+          BODY=$(jq -n --arg t "$TASK" '{contents:[{parts:[{text:$t}]}]}')
+
+          HTTP=""
+          HTTP=$(curl -sS --fail-with-body \
+            --connect-timeout 10 --max-time 60 --retry 2 --retry-delay 5 \
+            -o /tmp/gemini.json -w '%{http_code}' \
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent" \
+            -H "x-goog-api-key: ${GEMINI_API_KEY}" \
+            -H "Content-Type: application/json" \
+            -X POST -d "$BODY")
+          CURL_RC=$?
+
+          if [ "$CURL_RC" -ne 0 ]; then
+            echo "Gemini request failed. curl exit code: $CURL_RC. HTTP: ${HTTP:-none}"
+            if [ -s /tmp/gemini.json ]; then
+              echo "Response body:"
+              cat /tmp/gemini.json
+            fi
+            exit 1
+          fi
+
+          echo "Gemini HTTP ${HTTP:-none}"
+
+          if ! jq -e '.candidates[0].content.parts[0].text' /tmp/gemini.json > /dev/null 2>&1; then
+            echo "Gemini response has no usable text. Response body:"
+            cat /tmp/gemini.json
+            exit 1
+          fi
+
+          jq -r '.candidates[0].content.parts[0].text' /tmp/gemini.json > /tmp/answer.txt
+
+          if [ ! -s /tmp/answer.txt ]; then
+            echo "Gemini returned empty text."
+            exit 1
+          fi
+
+          jq -n --arg id "$TASK_ID" --rawfile a /tmp/answer.txt \
+            '{task_id:$id,status:"completed",result:($a|rtrimstr("\n"))}' \
+            > tasks/outbox/test-002-result.json
+
+          echo "Wrote tasks/outbox/test-002-result.json"
+          cat tasks/outbox/test-002-result.json
+
+      - name: Commit the result
+        if: steps.guard.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+
+          if [ ! -f tasks/outbox/test-002-result.json ]; then
+            echo "No result file to commit."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add tasks/outbox/test-002-result.json
+
+          if git diff --cached --quiet; then
+            echo "Nothing changed."
+            exit 0
+          fi
+
+          git commit -m "Add result for test-002 (automated)"
+          git push
